@@ -199,6 +199,8 @@ class GenerationRunner(InferenceModule):
                 if stream is not None:
                     stream.synchronize()
                 pending_cache.save_prefill_layer(layer, 0, self.state.prompt_len, pending_k_file, pending_v_file)
+                pending_k_file.sync()
+                pending_v_file.sync()
                 layer_metas.append(pending_cache.layers[layer].get_metadata())
                 self.state.save_pending_turboquant_progress(layer_metas)
             return pending_cache

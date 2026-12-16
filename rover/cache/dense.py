@@ -22,8 +22,6 @@ if TYPE_CHECKING:
 class DenseKVCache(BaseKVCache):
     """Dense KV cache. Layout: (num_layers, 1, kv_heads, max_len, head_dim)."""
 
-    METADATA_FILE = "dense_lengths.json"
-
     @staticmethod
     def compute_file_sizes(*, config: ModelShape, runtime_config: RuntimeConfig, max_len: int) -> tuple[int, int]:
         tc = config.text_config
@@ -118,10 +116,8 @@ class DenseKVCache(BaseKVCache):
     def metadata_payload(self, base_dir: Path) -> dict:
         if self._decode_base_len is not None:
             return {"decode_base_len": self._decode_base_len}
-        sidecar = base_dir / self.METADATA_FILE
-        with open(sidecar, "w") as f:
-            json.dump({"cur_len": self._cur_len}, f)
-        return {"decode_base_len": None, "lengths_file": self.METADATA_FILE}
+        # Embed mutable prefill lengths in metadata so they commit together; legacy lengths_file still loads.
+        return self.get_metadata()
 
     @classmethod
     def resolve_metadata_payload(cls, base_dir: Path, payload: dict) -> dict:

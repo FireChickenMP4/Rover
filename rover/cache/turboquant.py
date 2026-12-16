@@ -15,6 +15,7 @@ from rover.diagnostics.tracing import tracer
 from rover.kernels import loader as _ext
 from rover.models.spec import ModelShape
 from rover.runtime.config import RuntimeConfig
+from rover.storage.files import write_json_atomic
 
 if TYPE_CHECKING:
     from rover.cache.dense import DenseKVCache
@@ -819,8 +820,7 @@ class TurboQuantKVCache(BaseKVCache):
             layers = [layer.get_metadata() for layer in self.layers]
         sidecar = base_dir / self.METADATA_FILE
         if self._decode_prefill_layers is None or not sidecar.exists():
-            with open(sidecar, "w") as f:
-                json.dump({"layers": layers}, f)
+            write_json_atomic(sidecar, {"layers": layers})
         return {
             "decode_base_len": self._decode_base_len,
             "layers_file": self.METADATA_FILE,

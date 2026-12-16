@@ -22,6 +22,7 @@ from rover.storage.files import (
     _save_tensor_checkpoint,
     create_cache_file,
     swap_cache_file,
+    write_json_atomic,
 )
 
 
@@ -104,6 +105,8 @@ class GenerationState:
         self._prefill_inputs_meta: list[dict] | None = None
         self._vision_input_meta: list[dict] = []
         self._static_state_dirty = True
+        self._static_state_file: str | None = None
+        self._dynamic_state_file: str | None = None
         self.decode_rope_offset: int = prompt_len
         self.pixel_values: torch.Tensor | None = pixel_values
         self.image_grid_thw: torch.Tensor | None = image_grid_thw
@@ -269,6 +272,8 @@ class GenerationState:
         state._pixel_values_meta = pixel_values_meta
         state._pixel_values_videos_meta = pixel_values_videos_meta
         state._static_state_dirty = False
+        state._static_state_file = metadata["static_state_file"]
+        state._dynamic_state_file = metadata["dynamic_state_file"]
         state.decode_rope_offset = metadata["decode_rope_offset"]
         if phase != Phase.PREPARE_PREFILL:
             state.load_kvh()
@@ -304,8 +309,7 @@ class GenerationState:
 
     def save_pending_turboquant_progress(self, layers: list[dict]) -> None:
         _, _, meta_path = self.pending_turboquant_paths()
-        with open(meta_path, "w") as f:
-            json.dump({"completed_layers": len(layers), "layers": layers}, f)
+        write_json_atomic(meta_path, {"completed_layers": len(layers), "layers": layers})
 
     def init_pending_turboquant(self) -> None:
         key_nbytes, value_nbytes = compute_kv_file_sizes(
@@ -494,52 +498,58 @@ class GenerationState:
         self._cache_metadata = self._kv_cache.get_metadata()
         return self._kv_cache.metadata_payload(self._base_dir)
 
+    def _write_state_file(self, name: str, current: str | None, payload: dict) -> str:
+        # Alternate between two state files so the previous snapshot stays intact until metadata.json is replaced.
+        if name == current:
+            name = f"{Path(name).stem}.alt.json"
+        write_json_atomic(self._base_dir / name, payload)
+        return name
+
     def save_metadata(self):
         config_path = self._base_dir / self.CONFIG_FILE
         if not config_path.exists():
-            with open(config_path, "w") as f:
-                json.dump(self._config.to_dict(), f)
+            write_json_atomic(config_path, self._config.to_dict())
         runtime_path = self._base_dir / self.RUNTIME_CONFIG_FILE
         if not runtime_path.exists():
-            with open(runtime_path, "w") as f:
-                json.dump(self._runtime_config.to_dict(), f)
-        static_path = self._base_dir / self.STATIC_STATE_FILE
-        if self._static_state_dirty or not static_path.exists():
-            with open(static_path, "w") as f:
-                json.dump(
-                    {
-                        "input_ids": self._input_ids.tolist(),
-                        "image_grid_thw": self.image_grid_thw.tolist() if self.image_grid_thw is not None else None,
-                        "video_grid_thw": self.video_grid_thw.tolist() if self.video_grid_thw is not None else None,
-                        "pixel_values_meta": self._pixel_values_meta,
-                        "pixel_values_videos_meta": self._pixel_values_videos_meta,
-                        "prefill_inputs_meta": self._prefill_inputs_meta,
-                        "vision_input_meta": self._vision_input_meta,
-                    },
-                    f,
-                )
-            self._static_state_dirty = False
-        with open(self._base_dir / self.DYNAMIC_STATE_FILE, "w") as f:
-            json.dump(
+            write_json_atomic(runtime_path, self._runtime_config.to_dict())
+        static_file = self._static_state_file
+        if self._static_state_dirty or static_file is None or not (self._base_dir / static_file).exists():
+            static_file = self._write_state_file(
+                self.STATIC_STATE_FILE,
+                static_file,
                 {
-                    "layer_progress": self._layer_progress,
-                    "vision_layer_progress": self._vision_layer_progress,
-                    "generated_tokens": self._generated_tokens,
+                    "input_ids": self._input_ids.tolist(),
+                    "image_grid_thw": self.image_grid_thw.tolist() if self.image_grid_thw is not None else None,
+                    "video_grid_thw": self.video_grid_thw.tolist() if self.video_grid_thw is not None else None,
+                    "pixel_values_meta": self._pixel_values_meta,
+                    "pixel_values_videos_meta": self._pixel_values_videos_meta,
+                    "prefill_inputs_meta": self._prefill_inputs_meta,
+                    "vision_input_meta": self._vision_input_meta,
                 },
-                f,
             )
-        with open(self._base_dir / self.METADATA_FILE, "w") as f:
-            metadata = {
-                "total_chunks": self.total_chunks,
-                "phase": self.phase.value,
-                "decode_kv_tokens": self._decode_kv_tokens,
-                "static_state_file": self.STATIC_STATE_FILE,
-                "dynamic_state_file": self.DYNAMIC_STATE_FILE,
-                "kv_cache": {"format": self._cache_format, "data": self._kv_cache_metadata_payload()},
-                "decode_rope_offset": self.decode_rope_offset,
-                "pending_turboquant": self._pending_turboquant,
-            }
-            json.dump(metadata, f)
+        dynamic_file = self._write_state_file(
+            self.DYNAMIC_STATE_FILE,
+            self._dynamic_state_file,
+            {
+                "layer_progress": self._layer_progress,
+                "vision_layer_progress": self._vision_layer_progress,
+                "generated_tokens": self._generated_tokens,
+            },
+        )
+        metadata = {
+            "total_chunks": self.total_chunks,
+            "phase": self.phase.value,
+            "decode_kv_tokens": self._decode_kv_tokens,
+            "static_state_file": static_file,
+            "dynamic_state_file": dynamic_file,
+            "kv_cache": {"format": self._cache_format, "data": self._kv_cache_metadata_payload()},
+            "decode_rope_offset": self.decode_rope_offset,
+            "pending_turboquant": self._pending_turboquant,
+        }
+        write_json_atomic(self._base_dir / self.METADATA_FILE, metadata)
+        self._static_state_file = static_file
+        self._dynamic_state_file = dynamic_file
+        self._static_state_dirty = False
 
     # ---- KV/H IO ----
 
@@ -831,7 +841,6 @@ class GenerationState:
                     self.kv_cache.save_prefill_layer(layer, start, end, self._k_file, self._v_file)
                     if self.h is not None:
                         self.write_h(Range(layer, start, end))
-                    self._saved_progress[layer] = current
                     dirty_files.extend((self._k_file, self._v_file))
                     if self.h is not None:
                         dirty_files.append(self._h_file)
@@ -842,7 +851,6 @@ class GenerationState:
                 and not self._saved_prefill_output_hidden
             ):
                 self.write_prefill_output_hidden()
-                self._saved_prefill_output_hidden = True
                 dirty_files.append(self._h_file)
         elif self.phase in {Phase.DECODING_DENSE_OVERLAP, Phase.DECODING}:
             if self._decode_kv_tokens > self._saved_decode_kv_tokens:
@@ -853,10 +861,15 @@ class GenerationState:
                         self._decode_kv_tokens,
                         self._kv_file,
                     )
-                self._saved_decode_kv_tokens = self._decode_kv_tokens
                 dirty_files.append(self._kv_file)
-        with tracer.timer("commit_save_metadata", sync_cuda=self._runtime_config.sync_cuda_timers):
-            self.save_metadata()
         for file in {id(file): file for file in dirty_files}.values():
             file.sync()
             file.discard_all_page_cache()
+        with tracer.timer("commit_save_metadata", sync_cuda=self._runtime_config.sync_cuda_timers):
+            self.save_metadata()
+        if self.phase == Phase.PREFILLING:
+            self._saved_progress = self._layer_progress.copy()
+            if not self._uses_full_h and self._h_file in dirty_files:
+                self._saved_prefill_output_hidden = True
+        elif self.phase in {Phase.DECODING_DENSE_OVERLAP, Phase.DECODING}:
+            self._saved_decode_kv_tokens = self._decode_kv_tokens

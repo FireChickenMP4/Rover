@@ -1,11 +1,25 @@
 """Binary tensor storage and checkpoint file operations."""
 
+import json
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import torch
 
 from rover.storage.worker import io_thread
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    # Same-directory rename prevents partial JSON reads on process crashes without per-token fsync overhead.
+    tmp = NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False)
+    try:
+        with tmp:
+            json.dump(payload, tmp)
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
 
 
 def _fsync_dir(path: Path) -> None:
